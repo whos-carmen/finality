@@ -85,6 +85,8 @@ What a server sends is bounded; the rest is left out with a warning in the clien
 
 ### Mod fonts and images
 
+GNU Unifont is the last fallback for all font families, including mod fonts.
+
 `src/assets.rs` resolves `"<mod_id>:<path>"` through a byte loader the host installs (`set_asset_loader`, wired in `crates/horizon-game/src/lib.rs` to `finality_lua::read_package_asset`), so this crate knows nothing about mod packages.
 
 ### `PanelAction` payload (emitted to `horizon.panel.on_action`)
