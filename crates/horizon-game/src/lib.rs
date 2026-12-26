@@ -57,6 +57,7 @@ pub fn main() {
     horizon_gamecontroller::register();
     horizon_guest_stack::prepare_main();
     horizon_mod_host::exit_if_compile_child();
+    horizon_client::set_entity_attachment_snapshot(horizon_mod_host::snapshot_entity_attachments);
     horizon_mod_host::set_inspect_entity_handler(horizon_client::request_inspect_entity);
     horizon_mod_host::set_panel_op_handler(|json| horizon_client::push_panel_op_json(&json));
     horizon_client::set_panel_action_handler(horizon_mod_host::dispatch_panel_action_json);

@@ -311,6 +311,11 @@ cow:goals({{1, kit.Goal({
             if tick >= 5 {
                 timings.push(start.elapsed());
             }
+            // The real level settles mob.data before publishing the next snapshot.
+            let runtime = rt.lock().unwrap();
+            for id in 9000..9100 {
+                runtime.entity_state(id);
+            }
             game.mobs = mobs;
         }
         timings.sort();

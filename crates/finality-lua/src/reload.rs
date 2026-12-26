@@ -153,6 +153,7 @@ impl LuauRuntime {
             return ReloadReport { generation: self.generation(), errors, ..Default::default() };
         }
 
+        self.renew_mob_data();
         let commands_before = self.command_specs();
         let (affected, old_windows) = {
             let mut b = self.bridge().lock().unwrap();

@@ -81,6 +81,7 @@ fn finality_on_tick_runs_for_vanilla_mobs_too() {
                 game.mobs.push(mob);
             }
             let _world = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+            horizon_client::set_entity_attachment_snapshot(finality_lua::snapshot_entity_attachments);
             // How often each mob's saved data says it ticked, after `ticks` more of them.
             let after = |game: &mut super::super::Game<'_>, ticks: usize| {
                 for _ in 0..ticks {
@@ -120,6 +121,22 @@ fn finality_on_tick_runs_for_vanilla_mobs_too() {
             assert!(finality_lua::reload(None, None).unwrap().errors.is_empty());
             assert!(!game.native_tick_round().is_listening());
             assert_eq!(after(game, 2), [5, 8, 2]);
+
+            // A save or unload inside this tick must see the change even though the level has not flushed.
+            script(r#"{ "minecraft:cow" }"#);
+            assert!(finality_lua::reload(None, None).unwrap().errors.is_empty());
+            game.world.game_time += 1;
+            game.tick_creature_entities().unwrap();
+            for unload in [false, true] {
+                let chunks = game.entity_chunks(&[(0, 0)].into_iter().collect(), unload);
+                let cow = chunks.iter().flat_map(|(_, tags)| tags)
+                    .find(|tag| horizon_client::entity_nbt::kind(tag).as_deref() == Some("minecraft:cow"))
+                    .expect("cow was saved");
+                let data = cow.get(horizon_mod_runtime::attachments::ATTACHMENTS_KEY).unwrap()
+                    .get("finality_lua").unwrap().get("state").unwrap().get("value").unwrap();
+                assert_eq!(data.get("ticks"), Some(&horizon_core::nbt::Tag::Long(6)));
+            }
+
         });
     });
 }

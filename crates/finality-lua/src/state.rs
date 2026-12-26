@@ -203,21 +203,51 @@ pub(crate) fn saved_text_key(key: &str) -> &str {
 #[derive(Debug)]
 pub struct TooLarge;
 
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("too much script state to save")
+    }
+}
+impl std::error::Error for TooLarge {}
+
+/// The disk writer replaces strings that exceed its modified UTF-8 limit with an empty string.
+fn check_saved_string(text: &str, prefix: usize) -> Result<(), TooLarge> {
+    let max = usize::from(u16::MAX) - prefix;
+    if text.len() > max || (text.len() > max / 2 && text.encode_utf16().map(|c| match c {
+        1..=127 => 1,
+        0..=2047 => 2,
+        _ => 3,
+    }).sum::<usize>() > max) {
+        return Err(TooLarge);
+    }
+    Ok(())
+}
+
 struct Encoder {
     /// For a saved table: keeps number keys apart from text.
     saved: bool,
     left: usize,
+    /// Whether what was saved gives the same table back: nothing was left out or turned into something else.
+    exact: bool,
     /// The tables being converted, outermost first. One that comes up again inside itself is left out.
     path: Vec<*const std::ffi::c_void>,
+    seen: std::collections::HashSet<*const std::ffi::c_void>,
 }
 
 impl Encoder {
     fn new(saved: bool) -> Self {
-        Self { saved, left: MAX_STATE_VALUES, path: Vec::new() }
+        Self { saved, left: MAX_STATE_VALUES, exact: true, path: Vec::new(), seen: Default::default() }
     }
 
     fn value(&mut self, value: &mlua::Value) -> Result<Option<JsonValue>, TooLarge> {
         self.left = self.left.checked_sub(1).ok_or(TooLarge)?;
+        let json = self.convert(value)?;
+        // A vector is saved as a table.
+        self.exact &= json.is_some() && !matches!(value, mlua::Value::Vector(_));
+        Ok(json)
+    }
+
+    fn convert(&mut self, value: &mlua::Value) -> Result<Option<JsonValue>, TooLarge> {
         Ok(match value {
             mlua::Value::Boolean(b) => Some(JsonValue::Bool(*b)),
             mlua::Value::Integer(i) => Some(JsonValue::from(*i)),
@@ -227,13 +257,22 @@ impl Encoder {
                 let finite = axes.iter().all(|(_, n)| n.is_finite());
                 finite.then(|| JsonValue::Object(axes.map(|(name, n)| (name.to_owned(), JsonValue::from(f64::from(n)))).into_iter().collect()))
             }
-            mlua::Value::String(s) => s.to_str().ok().map(|s| JsonValue::String(s.to_owned())),
+            mlua::Value::String(s) => {
+                if let Ok(s) = s.to_str() {
+                    if self.saved { check_saved_string(&s, 0)?; }
+                    Some(JsonValue::String(s.to_owned()))
+                } else { None }
+            },
             mlua::Value::Table(t) => {
                 if self.path.len() > MAX_STATE_DEPTH || self.path.contains(&t.to_pointer()) {
                     return Ok(None);
                 }
+                if self.saved && self.exact {
+                    self.exact = !t.is_readonly() && t.metatable().is_none()
+                        && (self.path.is_empty() || self.seen.insert(t.to_pointer()));
+                }
                 self.path.push(t.to_pointer());
-                let list = array_len(t).filter(|_| !(self.saved && self.path.len() == 1));
+                let list = if self.saved && self.path.len() == 1 { None } else { self.array_len(t) };
                 let table = match list {
                     Some(len) => self.list(t, len)?,
                     None => JsonValue::Object(self.map(t)?),
@@ -255,7 +294,7 @@ impl Encoder {
     fn list(&mut self, t: &mlua::Table, len: usize) -> Result<JsonValue, TooLarge> {
         let mut items = Vec::new();
         for i in 1..=len {
-            if let Ok(v) = t.get::<mlua::Value>(i) {
+            if let Ok(v) = t.raw_get::<mlua::Value>(i) {
                 items.extend(self.value(&v)?);
             }
         }
@@ -264,50 +303,63 @@ impl Encoder {
 
     fn map(&mut self, t: &mlua::Table) -> Result<Map<String, JsonValue>, TooLarge> {
         let mut map = Map::new();
-        for (k, v) in t.pairs::<mlua::Value, mlua::Value>().flatten() {
+        t.for_each(|k: mlua::Value, v: mlua::Value| {
             let key = match k {
                 mlua::Value::String(s) => match s.to_str() {
-                    Ok(s) if self.saved && s.starts_with(NUMBER_KEY) => format!("{NUMBER_KEY}{}", &*s),
-                    Ok(s) => s.to_owned(),
-                    Err(_) => continue,
+                    Ok(s) => {
+                        let escaped = self.saved && s.starts_with(NUMBER_KEY);
+                        if self.saved {
+                            check_saved_string(&s, usize::from(escaped)).map_err(mlua::Error::external)?;
+                        }
+                        if escaped { format!("{NUMBER_KEY}{}", &*s) } else { s.to_owned() }
+                    },
+                    Err(_) => {
+                        self.exact = false;
+                        return Ok(());
+                    }
                 },
                 mlua::Value::Integer(i) if self.saved => number_key(i as f64),
                 mlua::Value::Number(f) if self.saved && f.is_finite() => number_key(f),
                 mlua::Value::Integer(i) => i.to_string(),
                 mlua::Value::Number(f) if f.is_finite() => f.to_string(),
-                _ => continue,
+                _ => {
+                    self.exact = false;
+                    return Ok(());
+                }
             };
-            if let Some(value) = self.value(&v)? {
+            if let Some(value) = self.value(&v).map_err(mlua::Error::external)? {
                 map.insert(key, value);
             }
-        }
+            Ok(())
+        }).map_err(|_| TooLarge)?;
         Ok(map)
     }
-}
 
-/// The length of a table that is a list, counting from 1 without a gap (matching Luau/JSON conventions).
-fn array_len(t: &mlua::Table) -> Option<usize> {
-    let (mut max_index, mut count) = (0usize, 0usize);
-    for (k, v) in t.pairs::<mlua::Value, mlua::Value>().flatten() {
-        if matches!(
-            v,
-            mlua::Value::Function(_)
-                | mlua::Value::Thread(_)
-                | mlua::Value::UserData(_)
-                | mlua::Value::LightUserData(_)
-                | mlua::Value::Error(_)
-        ) {
-            continue;
+    /// The length of a table that is a list, counting from 1 without a gap (matching Luau/JSON conventions).
+    fn array_len(&mut self, t: &mlua::Table) -> Option<usize> {
+        let (mut max_index, mut count) = (0usize, 0usize);
+        for (k, v) in t.pairs::<mlua::Value, mlua::Value>().flatten() {
+            if matches!(
+                v,
+                mlua::Value::Function(_)
+                    | mlua::Value::Thread(_)
+                    | mlua::Value::UserData(_)
+                    | mlua::Value::LightUserData(_)
+                    | mlua::Value::Error(_)
+            ) {
+                self.exact = false;
+                continue;
+            }
+            let index = match k {
+                mlua::Value::Integer(i) if i >= 1 => i as usize,
+                mlua::Value::Number(f) if f >= 1.0 && f.fract() == 0.0 => f as usize,
+                _ => return None,
+            };
+            max_index = max_index.max(index);
+            count += 1;
         }
-        let index = match k {
-            mlua::Value::Integer(i) if i >= 1 => i as usize,
-            mlua::Value::Number(f) if f >= 1.0 && f.fract() == 0.0 => f as usize,
-            _ => return None,
-        };
-        max_index = max_index.max(index);
-        count += 1;
+        (count > 0 && max_index == count).then_some(max_index)
     }
-    (count > 0 && max_index == count).then_some(max_index)
 }
 
 /// Converts a `serde_json::Value` into a Luau value.
@@ -347,10 +399,17 @@ fn decode(lua: &mlua::Lua, value: &JsonValue, saved: bool) -> mlua::Result<mlua:
 
 /// Converts a Luau table into an `EntityAiState`, stripping non-serializable entries.
 pub fn lua_table_to_state(table: &mlua::Table) -> Result<EntityAiState, TooLarge> {
-    match Encoder::new(true).value(&mlua::Value::Table(table.clone()))? {
-        Some(JsonValue::Object(map)) => Ok(EntityAiState::from_map(map)),
-        _ => Ok(EntityAiState::default()),
-    }
+    Ok(encode(table)?.0)
+}
+
+/// [`lua_table_to_state`], and whether [`state_to_lua_table`] gives the same table back.
+pub(crate) fn encode(table: &mlua::Table) -> Result<(EntityAiState, bool), TooLarge> {
+    let mut encoder = Encoder::new(true);
+    let state = match encoder.value(&mlua::Value::Table(table.clone()))? {
+        Some(JsonValue::Object(map)) => EntityAiState::from_map(map),
+        _ => EntityAiState::default(),
+    };
+    Ok((state, encoder.exact))
 }
 
 /// Converts an `EntityAiState` into a fresh Luau table.

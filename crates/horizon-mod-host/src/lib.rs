@@ -57,3 +57,6 @@ pub fn dispatch_panel_action_json(json: &str) {
 pub fn read_package_asset(path: &str) -> Option<Vec<u8>> {
     finality_lua::read_package_asset(path)
 }
+
+/// Finality: includes script data changed since the last tick in an entity snapshot.
+pub use finality_lua::snapshot_entity_attachments;

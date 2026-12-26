@@ -48,6 +48,7 @@ export type Mob = {
     in_water: boolean,
     navigation_done: boolean,
     nearest_player: PlayerInfo?,
+    -- One persistent table shared by this mob's goals and events. Change its fields.
     data: { [any]: any },
     block: (self: Mob, x: number, y: number, z: number) -> string?,
     surface_height: (self: Mob, x: number, z: number) -> number?,
@@ -183,6 +184,7 @@ export type GoalMob = Mob & {
     attack: (self: GoalMob, target: number | NearbyEntity | PlayerInfo) -> (),
 }
 
+-- Each goal instance keeps its own self. Only plain data carries over when its definition reloads.
 export type GoalDef = {
     name: string,
     flags: { GoalFlag }?,
@@ -195,7 +197,7 @@ export type GoalDef = {
 }
 
 -- The mob of an `on_...` callback or an `entity_interact` event. It has no methods: those need a goal. Changes to
--- `data` are kept, except in `on_death`.
+-- `data` are shared with that mob's goals.
 export type EventMob = {
     id: number,
     kind: string,
