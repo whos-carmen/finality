@@ -118,6 +118,18 @@ pub struct BodyRotation {
     /// side that keeps the passenger list sets it: the server in `sync_riders`, a client from
     /// `SetPassengers` before its tick's turn.
     pub mob_passenger: bool,
+    /// Finality: what a script's goal asked of the body.
+    order: Option<BodyOrder>,
+    ordered_at: Option<u32>,
+    reported_yaw: Option<f32>,
+}
+/// Finality: turns the body of a standing mob `toward` a yaw, by at most `step` degrees a tick, or keeps it where it is.
+#[derive(Clone, Copy, Debug)]
+struct BodyOrder {
+    toward: Option<f32>,
+    step: f32,
+    /// How many more ticks it holds, unless it is asked for again.
+    ticks: u8,
 }
 impl Mob {
     /// `Mob.getMaxHeadXRot`, with `Wolf`'s 20 degrees while sitting.
@@ -464,6 +476,12 @@ impl Mob {
         let dx = self.position.x - self.previous.x;
         let dz = self.position.z - self.previous.z;
         let max = self.kind.max_head_y_rot;
+        let order = self.ai.body.order;
+        self.ai.body.ordered_at = None;
+        self.ai.body.order = order.and_then(|order| {
+            let ticks = order.ticks.checked_sub(1).filter(|left| *left > 0)?;
+            Some(BodyOrder { ticks, ..order })
+        });
         if dx * dx + dz * dz > ARRIVED {
             self.body_yaw = self.yaw;
             self.head_yaw = rotate_if_necessary(self.head_yaw, self.body_yaw, max);
@@ -472,6 +490,12 @@ impl Mob {
         } else if self.ai.body.mob_passenger {
             // `notCarryingMobPassengers`: a standing vehicle with a mob on it
             // keeps its body, its stable head and its count where they were.
+        } else if let Some(order) = order.filter(|_| self.can_order_body()) {
+            self.ai.body.ordered_at = Some(self.age);
+            let toward = order.toward.unwrap_or(self.body_yaw);
+            self.show_body(rotate_towards(self.body_yaw, toward, order.step));
+            // Else its first step would swing the body back to where it stood.
+            self.yaw = self.body_yaw;
         } else if (self.head_yaw - self.ai.body.last_stable_head).abs() > 15.0 {
             self.ai.body.head_stable_time = 0;
             self.ai.body.last_stable_head = self.head_yaw;
@@ -485,6 +509,48 @@ impl Mob {
                     rotate_if_necessary(self.body_yaw, self.head_yaw, max * (1.0 - fraction));
             }
         }
+    }
+    /// Finality: for three ticks (a goal ticks every other one) and while the mob stands, turns its body toward a yaw
+    /// by at most `step` degrees a tick, or keeps it where it is. The head goes no further than its neck does.
+    pub fn order_body(&mut self, toward: Option<f32>, step: f32) -> bool {
+        if !self.can_order_body() || toward.is_some_and(|yaw| !yaw.is_finite() || !(0.0 < step && step <= 180.0)) {
+            return false;
+        }
+        self.ai.body.order = Some(BodyOrder {
+            toward: toward.map(wrap),
+            step,
+            ticks: 3,
+        });
+        true
+    }
+
+    fn can_order_body(&self) -> bool {
+        self.species() != Species::Shulker
+            && self.extra.mount.is_none()
+            && self.extra.rider.is_none()
+            && self.rider.is_none()
+            && !self.ai.body.mob_passenger
+    }
+
+    /// Only report transitions or turns, not the same yaw every tick.
+    pub fn ordered_body_change(&mut self) -> Option<Option<f32>> {
+        let body = &self.ai.body;
+        if body.ordered_at.is_none() && body.reported_yaw.is_none() {
+            return None;
+        }
+        let yaw = (body.ordered_at == Some(self.age) && self.alive() && self.can_order_body()).then(|| wrap(self.body_yaw));
+        (self.ai.body.reported_yaw != yaw).then(|| {
+            self.ai.body.reported_yaw = yaw;
+            yaw
+        })
+    }
+    /// Finality: puts the body where an order, or the server for a client's copy, has it. It follows the head again
+    /// only once the head has been still for a while.
+    pub fn show_body(&mut self, yaw: f32) {
+        self.body_yaw += wrap(yaw - self.body_yaw);
+        self.head_yaw += wrap(rotate_if_necessary(self.head_yaw, self.body_yaw, self.kind.max_head_y_rot) - self.head_yaw);
+        self.ai.body.last_stable_head = self.head_yaw;
+        self.ai.body.head_stable_time = 0;
     }
 }
 /// Entity.rotlerp used by Mob.lookAt (clamped turn, no wrap of the result).
@@ -544,6 +610,63 @@ mod body_rotation_tests {
         held.position.x += 1.0;
         held.body_rotation_tick();
         assert_eq!(held.body_yaw, 90.0);
+    }
+
+    /// Finality: a script's goal holds or turns the body of a standing mob, for as long as it goes on asking.
+    #[test]
+    fn a_body_order_holds_and_turns_a_standing_mob() {
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.max_head_y_rot = 75.0;
+        let mut m = Mob::new(1, Arc::new(kind), Vec3::ZERO, 0.0);
+        (m.body_yaw, m.head_yaw) = (0.0, 60.0);
+        let tick = |m: &mut Mob, order: Option<(Option<f32>, f32)>| {
+            if let Some((toward, step)) = order {
+                m.order_body(toward, step);
+            }
+            m.previous = m.position;
+            m.body_rotation_tick();
+        };
+        for n in 0..40 {
+            tick(&mut m, (n % 2 == 0).then_some((None, 0.0)));
+        }
+        assert_eq!((m.body_yaw, m.head_yaw), (0.0, 60.0), "held under a turned head");
+        // Across the wrap, no further in a tick than asked, and with the head on its neck.
+        (m.body_yaw, m.head_yaw) = (170.0, 170.0);
+        let mut last = m.body_yaw;
+        for n in 0..12 {
+            tick(&mut m, (n % 2 == 0).then_some((Some(-90.0), 10.0)));
+            assert!((m.body_yaw - last - 10.0).abs() < 1e-3 || wrap(m.body_yaw + 90.0).abs() < 1e-3);
+            assert!(wrap(m.head_yaw - m.body_yaw).abs() <= 75.001);
+            assert_eq!(m.yaw, m.body_yaw);
+            last = m.body_yaw;
+        }
+        assert!(wrap(m.body_yaw + 90.0).abs() < 1e-3, "{}", m.body_yaw);
+        // Not asked for any more: the body follows the head, but does not jump there.
+        m.head_yaw = m.body_yaw + 50.0;
+        let start = m.body_yaw;
+        for _ in 0..8 {
+            tick(&mut m, None);
+        }
+        assert_eq!(m.body_yaw, start);
+        for _ in 0..30 {
+            tick(&mut m, None);
+        }
+        assert!(wrap(m.body_yaw - m.head_yaw).abs() < 1.0);
+        // Walking, the body goes where the walk goes.
+        m.order_body(None, 0.0);
+        (m.previous, m.yaw) = (m.position, 90.0);
+        m.position.x += 1.0;
+        m.body_rotation_tick();
+        assert_eq!(m.body_yaw, 90.0);
+        assert_eq!(m.ordered_body_change(), None);
+        m.rider = Some(crate::mobs::equine::Rider::default());
+        assert!(!m.order_body(Some(0.0), 10.0), "a player is in control");
+        m.rider = None;
+        m.extra.mount = Some(2);
+        assert!(!m.order_body(Some(0.0), 10.0), "a mounted mob follows its vehicle");
+        m.extra.mount = None;
+        m.extra.rider = Some(3);
+        assert!(!m.order_body(Some(0.0), 10.0), "an occupied seat takes precedence");
     }
 }
 

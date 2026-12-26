@@ -167,6 +167,10 @@ export type GoalMob = Mob & {
     head_yaw: number?,
     head_pitch: number?,
     body_yaw: number?,
+    -- Standing body orders last up to three ticks. Movement and riding take precedence.
+    hold_body: (self: GoalMob) -> (),
+    -- Shortest path to a finite yaw; speed defaults to 10 and must be in (0, 180].
+    turn_body: (self: GoalMob, yaw: number, degrees_per_tick: number?) -> (),
     eye_position: vector,
     can_see: (self: GoalMob, point: vector, range: number?, fov: number?) -> boolean,
     heard: (self: GoalMob, kind: string?, sensitivity: number?) -> { HeardEvent },

@@ -294,6 +294,12 @@ impl<'a> GoalContext<'a> {
     pub fn rotation_pose(&self) -> Option<[f32; 3]> {
         self.inner.rotation_pose()
     }
+    /// Finality: for three ticks and while the mob stands, turns its body toward the yaw `toward` by at
+    /// most `step` degrees a tick, or keeps it where it is. False if the backend can't.
+    #[doc(hidden)]
+    pub fn order_body(&mut self, toward: Option<f32>, step: f32) -> bool {
+        self.inner.order_body(toward, step)
+    }
     /// `setTarget`; `None` clears it. The target resolves through the tick's
     /// view: a mob, or the player the tick sees. False when the target cannot
     /// be stored — the mob's brain owns its target, as the write handle's own
@@ -341,6 +347,10 @@ pub trait GoalCxBackend {
     /// Finality: authoritative head yaw, head pitch and body yaw, in degrees.
     fn rotation_pose(&self) -> Option<[f32; 3]> {
         None
+    }
+    /// Finality: `GoalContext::order_body`.
+    fn order_body(&mut self, _toward: Option<f32>, _step: f32) -> bool {
+        false
     }
     fn reachable_area(&self, _cost: f32, _visit: &mut dyn FnMut([i32; 3], f32)) -> Option<bool> {
         None

@@ -106,3 +106,44 @@ fn synced_client_queries_follow_replacement_retirement_and_level_changes() {
         assert_eq!(values(game), [81]);
     });
 }
+
+#[test]
+#[ignore = "requires prepared vanilla data"]
+fn finality_client_uses_synced_body_yaw_until_the_order_is_removed() {
+    use horizon_protocol::packets::play::{AddEntity, Clientbound};
+    use horizon_client::mobs::living::wrap;
+
+    with_client_game(|game| {
+        let (pipe, _server) = horizon_protocol::connection::Pipe::pair();
+        game.connect_local(pipe, "BodyMirror").unwrap();
+        let kind = game.remote.as_ref().unwrap().builtin.registries
+            .get("minecraft:entity_type").unwrap().id("minecraft:cow").unwrap();
+        game.handle_packet(Clientbound::AddEntity(AddEntity {
+            id: 71, uuid: 71, kind, position: [0.5, 70.0, 0.5], velocity: [0.0; 3],
+            pitch: 0, yaw: 0, head_yaw: 0, data: 0,
+        })).unwrap();
+        let sync = |game: &mut Game<'_>, replace: bool, yaw: Option<f32>| {
+            game.remote_attachment_sync(&encode(&Message {
+                holder: Holder::Entity(71), replace,
+                changes: vec![AttachmentSync {
+                    namespace: "finality_lua".into(), name: "body".into(),
+                    value: yaw.map(|yaw| [("yaw".into(), Tag::Float(yaw.to_bits()))].into()),
+                }],
+            }).unwrap());
+        };
+        let tick = |game: &mut Game<'_>| {
+            game.tick_remote_entities(true);
+            wrap(game.mobs.iter().find(|mob| mob.id == 71).unwrap().body_yaw)
+        };
+        assert_eq!(tick(game), 0.0);
+        sync(game, true, Some(50.0)); // Initial snapshot when this client starts tracking.
+        assert_eq!(tick(game), 50.0);
+        sync(game, false, Some(65.0));
+        assert_eq!(tick(game), 65.0);
+        sync(game, false, None);
+        for _ in 0..22 {
+            tick(game);
+        }
+        assert_eq!(tick(game), 0.0);
+    });
+}

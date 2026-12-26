@@ -27,6 +27,7 @@ struct GoalCommands {
     set_delta_movement: Option<[f64; 3]>,
     add_delta_movement: Option<[f64; 3]>,
     attack: Option<u32>,
+    body: Option<crate::body::Order>,
 }
 
 /// One live mob goal instance driving a Luau goal table on Horizon's `GoalSelector`.
@@ -359,6 +360,8 @@ impl LuauGoal {
                     )?,
                 )?;
 
+                let c_body = cmds.clone();
+                crate::body::install(scope, &mob_table, move |order| c_body.lock().unwrap().body = Some(order))?;
                 let c_attack = cmds.clone();
                 mob_table.set(
                     "attack",
@@ -401,6 +404,13 @@ impl LuauGoal {
         }
         if let Some(d) = pending.add_delta_movement {
             cx.add_delta_movement(d);
+        }
+        if let Some(order) = pending.body {
+            let (toward, step) = match order {
+                crate::body::Order::Hold => (None, 0.0),
+                crate::body::Order::Turn { toward, step } => (Some(toward), step),
+            };
+            cx.order_body(toward, step);
         }
         // The game applies the blow after the goals, so `on_hurt` and `on_death` don't run in here.
         if let Some(target) = pending.attack {

@@ -93,6 +93,32 @@ end,
 - Nothing happens if the target is gone, is the mob itself, or is one the mob may not attack (a creative player, for
   example). A player is only found if it is the one the game has this mob look at on that tick.
 
+## Looking and turning
+
+`mob:look_at(target)` requests a head look; it does not immediately set a pose.
+`mob.head_yaw`, `mob.head_pitch` and `mob.body_yaw` are server angles in degrees at callback entry, or `nil`
+if the backend has no pose. `mob.yaw` is the entity's rotation, not the client's interpolated body angle.
+
+A goal can hold a standing mob's body with `mob:hold_body()`, or turn it by the shortest path with
+`mob:turn_body(yaw, degrees_per_tick?)`. The yaw must be finite; speed defaults to 10 and must be greater
+than 0 and at most 180. The last request wins and lasts up to three mob ticks. Call it again in `tick`
+to keep it active. Movement takes precedence. Orders do not control shulkers or mobs riding or carrying
+another entity. The head still obeys the species' neck limit.
+
+```lua
+-- In a goal with the look flag:
+tick = function(self, mob)
+    local player = mob.nearest_player
+    if player then
+        mob:hold_body()
+        mob:look_at(player.position)
+    end
+end,
+```
+
+Finality clients use the server's body yaw while the order applies; vanilla clients derive their own body pose.
+The order is not saved. Without an order, the body's normal rotation takes over.
+
 ## Reading the world
 
 | Function | Answers |
@@ -121,20 +147,9 @@ It runs for every loaded mob of the type, so keep it cheap; a goal runs only whi
 
 ## Reachable destinations
 
-Goal callbacks expose `mob.head_yaw`, `mob.head_pitch`, and `mob.body_yaw`
-in degrees when the backend supplies them; otherwise they are `nil`. They
-are authoritative server snapshots taken at callback entry, not the
-interpolated pose rendered by a client. `mob.yaw` remains entity rotation.
-`mob:look_at` requests a look-control target; it does not instantly set these
-angles or provide a separate body-turn command.
-
 See [Sight and hearing](perception.md) for directional vision, recent server events and a short-term memory example.
 
 See [Social perception](social.md) for goal methods that expose group membership, local movement and calls, including bounded collective reports that carry a remembered subject position.
-
-See [Rotation control design](rotation-design.md) for proposed mod-facing
-turn controls and their synchronization constraints; those controls are not
-implemented yet.
 
 For a reusable decision helper that combines family bonds, separation, alarms and exploration, see the [herding example](../examples/herding/README.md).
 

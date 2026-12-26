@@ -4,6 +4,7 @@
 //! bundles its own Luau scripts under `scripts/*.luau` (or `.lua`), either inside an
 //! unpacked mod folder (hot-reloadable) or a `.hmod` zip archive (reloaded on `/scripts reload`).
 
+mod body;
 pub mod commands;
 pub mod goals;
 mod live_world;
