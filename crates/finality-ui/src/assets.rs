@@ -39,6 +39,18 @@ fn load(path: &str) -> Option<Vec<u8>> {
     ASSET_LOADER.get().and_then(|loader| loader(path))
 }
 
+/// egui's fonts, and GNU Unifont for the scripts they lack: a player's chat, a mob's name or a sign may be in any.
+pub fn default_fonts() -> FontDefinitions {
+    const NAME: &str = "Unifont";
+    let mut defs = FontDefinitions::default();
+    let unifont = FontData::from_static(include_bytes!("../fonts/unifont.otf"));
+    defs.font_data.insert(NAME.to_owned(), Arc::new(unifont));
+    for faces in defs.families.values_mut() {
+        faces.push(NAME.to_owned());
+    }
+    defs
+}
+
 #[derive(Default)]
 pub struct UiAssets {
     /// Fonts read so far; `None` for one that is missing or broken.
@@ -81,7 +93,7 @@ impl UiAssets {
     }
 
     fn install_fonts(&self, ctx: &egui::Context) {
-        let mut defs = FontDefinitions::default();
+        let mut defs = default_fonts();
         let fallback = defs.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
         for (name, data) in &self.fonts {
             let Some(data) = data else { continue };
@@ -181,5 +193,21 @@ mod tests {
         let mut truncated = vec![0, 1, 0, 0];
         truncated.extend([0xff; 64]);
         assert!(!usable_font(&truncated));
+    }
+
+    /// Text of every script can be read, in egui's fonts and in a mod's own.
+    #[test]
+    fn every_script_has_glyphs() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(default_fonts());
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.label("A");
+        });
+        output.textures_delta.clear();
+        for c in "aéЖαłñ中文字体あア한글עבעربไทยहिन्दीԱბ→■".chars() {
+            for font in [egui::FontId::proportional(13.0), egui::FontId::monospace(13.0)] {
+                assert!(ctx.fonts_mut(|f| f.has_glyph(&font, c)), "{c:?} in {font:?}");
+            }
+        }
     }
 }

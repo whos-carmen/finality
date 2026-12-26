@@ -19,7 +19,7 @@ Finality extends Horizon with:
 
 - **Authoritative Finality docs (read and update these):**
   - `finality/UPSTREAM.md` — upstream base commit, list of modified upstream files, sync checklist
-  - `finality/docs/` — Finality-owned docs: feature docs (`scripting.md`, `ui-devtools.md`, `mob-templates.md`, `computers.md`, `navigation.md`, `perception.md`, `social.md`, `rotation-design.md`) and [`search-tips.md`](finality/docs/search-tips.md) (how to search this repo with `rg` and `git grep`)
+  - `finality/docs/` — Finality-owned docs: feature docs (`scripting.md`, `ui-devtools.md`, `mob-templates.md`, `computers.md`, `navigation.md`, `perception.md`, `social.md`) and [`search-tips.md`](finality/docs/search-tips.md) (how to search this repo with `rg` and `git grep`)
   - `finality/examples/` — example/test mods (e.g. `inspector_stick`)
   - `crates/finality-lua/types.luau` — single source of truth for the Luau scripting API
 - **Upstream Horizon reference only (do NOT edit; ignore its workflow rules):**

@@ -9,7 +9,7 @@ use crate::runtime::{
     LuauRuntime, hit_to_lua, player_to_lua, value_to_vec3, vec3_to_lua,
 };
 use crate::reload::mod_of;
-use crate::state::{EntityAiState, TooLarge, lua_table_to_state, state_to_lua_table};
+use crate::state::{lua_table_to_state, state_to_lua_table};
 use crate::sight::{BUDGET_MESSAGE, SightScan};
 use crate::world_api::{collect_nearby, collect_players, is_opaque_block_id, merge_nearby, surface_height_at};
 use mlua::{Function, Table, Value};
@@ -27,6 +27,7 @@ struct GoalCommands {
     set_delta_movement: Option<[f64; 3]>,
     add_delta_movement: Option<[f64; 3]>,
     attack: Option<u32>,
+    body: Option<crate::body::Order>,
 }
 
 /// One live mob goal instance driving a Luau goal table on Horizon's `GoalSelector`.
@@ -37,10 +38,10 @@ pub struct LuauGoal {
     goal_name: String,
     static_name: &'static str,
     flags: GoalFlags,
-    /// Instance-local transient state serialized per-mob across ticks (never saved to NBT).
-    instance_fields: EntityAiState,
-    /// Last runtime generation this instance synced against (enables seamless hot-reload).
-    generation: u64,
+    /// `self`: what this mob's goal keeps between callbacks, never saved. None before the first.
+    instance: Option<Table>,
+    /// The definition this instance inherits from. A partial reload may leave it unchanged.
+    definition: Option<Table>,
 }
 
 impl LuauGoal {
@@ -51,7 +52,6 @@ impl LuauGoal {
         goal_name: String,
         flags: GoalFlags,
     ) -> Self {
-        let generation = runtime.lock().unwrap().generation();
         let static_name = interned(&goal_name);
         Self {
             runtime,
@@ -60,57 +60,59 @@ impl LuauGoal {
             goal_name,
             static_name,
             flags,
-            instance_fields: EntityAiState::default(),
-            generation,
+            instance: None,
+            definition: None,
         }
     }
 
-    fn run_callback(&mut self, cx: &mut GoalContext<'_>, method: &str) -> Option<Value> {
-        let rt = self.runtime.lock().unwrap();
-        let current_gen = rt.generation();
-        if current_gen != self.generation {
-            self.generation = current_gen;
+    fn instance(&mut self, lua: &mlua::Lua, definition: Option<Table>) -> mlua::Result<Table> {
+        if let Some(table) = &self.instance
+            && self.definition.as_ref().map(Table::to_pointer) == definition.as_ref().map(Table::to_pointer)
+        {
+            return Ok(table.clone());
         }
+        let old = self.instance.take().and_then(|table| lua_table_to_state(&table).ok());
+        let table = match old {
+            Some(fields) => state_to_lua_table(lua, &fields)?,
+            None => lua.create_table()?,
+        };
+        if let Some(definition) = &definition {
+            let mt = lua.create_table()?;
+            mt.raw_set("__index", definition)?;
+            table.set_metatable(Some(mt))?;
+        }
+        self.definition = definition;
+        self.instance = Some(table.clone());
+        Ok(table)
+    }
+
+    fn run_callback(&mut self, cx: &mut GoalContext<'_>, method: &str) -> Option<Value> {
+        let runtime = Arc::clone(&self.runtime);
+        let rt = runtime.lock().unwrap();
         let lua = rt.lua();
 
-        // Look up the current generation's goal definition table.
-        let def_table: Table = {
+        // A reload may have moved the goal to or from a script set of its mod.
+        let definition = (|| {
             let b = rt.bridge().lock().unwrap();
             let goals = &b.registry.entities.get(&self.entity_kind)?.goals;
-            // A reload may have moved the goal to or from a script set of its mod.
             let named = || goals.iter().filter(|g| g.name == self.goal_name);
             let goal = named().find(|g| g.unit == self.mod_id).or_else(|| named().find(|g| mod_of(&g.unit) == mod_of(&self.mod_id)))?;
-            if self.mod_id != goal.unit {
-                self.mod_id = goal.unit.clone();
-            }
-            lua.registry_value::<Table>(&goal.definition).ok()?
-        };
-        let Ok(func) = def_table.get::<Function>(method) else {
+            self.mod_id.clone_from(&goal.unit);
+            lua.registry_value::<Table>(&goal.definition).ok()
+        })();
+        if definition.is_none() && self.instance.is_none() {
             return None;
-        };
-
-        // Build fresh `self` table inheriting methods from the current goal definition,
-        // overlaying this goal instance's transient fields.
-        let instance_table = state_to_lua_table(lua, &self.instance_fields).ok()?;
-        if let Ok(mt) = lua.create_table() {
-            let _ = mt.set("__index", def_table.clone());
-            let _ = instance_table.set_metatable(Some(mt));
         }
+        // Even when this method or goal disappeared, drop references to its old definition and closures.
+        let instance_table = self.instance(lua, definition.clone()).ok()?;
+        let func = definition?.raw_get::<Function>(method).ok()?;
 
         // Snapshot core mob properties from `GoalContext`.
         let mob_ref = cx.mob();
         let entity = mob_ref.entity();
         let entity_id = entity.id();
         let vel = cx.delta_movement();
-        let saved_state = rt
-            .bridge()
-            .lock()
-            .unwrap()
-            .entity_states
-            .get(&entity_id)
-            .cloned()
-            .unwrap_or_default();
-        let data_table = state_to_lua_table(lua, &saved_state).ok()?;
+        let data_table = rt.mob_data(entity_id).ok()?;
         let cmds = Arc::new(Mutex::new(GoalCommands::default()));
 
         let host = cx.host();
@@ -158,7 +160,7 @@ impl LuauGoal {
         let result = lua
             .scope(|scope| {
                 crate::live_world::install(scope, rt.live(), host, level_opt)?;
-                let mob_table = lua.create_table()?;
+                let mob_table = lua.create_table_with_capacity(0, 48)?;
                 mob_table.set("id", entity_id)?;
                 mob_table.set("kind", self.entity_kind.as_str())?;
                 mob_table.set("position", vec3_to_lua(pos))?;
@@ -358,6 +360,8 @@ impl LuauGoal {
                     )?,
                 )?;
 
+                let c_body = cmds.clone();
+                crate::body::install(scope, &mob_table, move |order| c_body.lock().unwrap().body = Some(order))?;
                 let c_attack = cmds.clone();
                 mob_table.set(
                     "attack",
@@ -378,26 +382,8 @@ impl LuauGoal {
             .flatten();
         crate::live_world::clear(rt.live());
 
-        // Persist updated `mob.data` back to bridge state store and mark dirty if changed.
-        let updated_state = lua_table_to_state(&data_table).unwrap_or_else(|TooLarge| {
-            rt.warn_once(format!("{}: mob.data of a {} is too large to save; what it held before is kept", self.mod_id, self.entity_kind));
-            saved_state.clone()
-        });
-        if updated_state != saved_state {
-            let mut b = rt.bridge().lock().unwrap();
-            b.social.restore(entity_id, &updated_state);
-            b.entity_states.insert(entity_id, updated_state);
-            b.dirty_states.insert(entity_id);
-        }
-
-        // Persist transient instance fields (`self.*`) across ticks of this goal object.
-        match lua_table_to_state(&instance_table) {
-            Ok(fields) => self.instance_fields = fields,
-            Err(TooLarge) => rt.warn_once(format!(
-                "{}: `self` of goal {} is too large to keep; keep large tables in a local of the script",
-                self.mod_id, self.goal_name
-            )),
-        }
+        rt.touched(entity_id);
+        drop(rt);
 
         // Apply buffered `GoalContext` commands.
         let pending = cmds.lock().unwrap();
@@ -418,6 +404,13 @@ impl LuauGoal {
         }
         if let Some(d) = pending.add_delta_movement {
             cx.add_delta_movement(d);
+        }
+        if let Some(order) = pending.body {
+            let (toward, step) = match order {
+                crate::body::Order::Hold => (None, 0.0),
+                crate::body::Order::Turn { toward, step } => (Some(toward), step),
+            };
+            cx.order_body(toward, step);
         }
         // The game applies the blow after the goals, so `on_hurt` and `on_death` don't run in here.
         if let Some(target) = pending.attack {
@@ -537,5 +530,22 @@ mod tests {
     #[test]
     fn a_name_is_kept_once() {
         assert!(std::ptr::eq(interned("graze"), interned(&"graze".to_owned())));
+    }
+
+    #[test]
+    fn goal_instance_keeps_live_fields_until_its_definition_changes() {
+        let runtime = Arc::new(Mutex::new(LuauRuntime::new(Vec::new()).unwrap()));
+        let mut goal = LuauGoal::new(runtime.clone(), "a".into(), "minecraft:cow".into(), "test".into(), GoalFlags::NONE);
+        let rt = runtime.lock().unwrap();
+        let lua = rt.lua();
+        let def = lua.load("return {base = 1}").eval::<Table>().unwrap();
+        let instance = goal.instance(lua, Some(def.clone())).unwrap();
+        lua.load("local self = ...; self.n = 42; self.v = vector.create(1, 2, 3); self.old = function() end")
+            .call::<()>(instance).unwrap();
+        lua.load("local self = ...; assert(self.n == 42 and type(self.v) == 'vector' and self.base == 1 and self.old)")
+            .call::<()>(goal.instance(lua, Some(def)).unwrap()).unwrap();
+        let new = lua.load("return {base = 2}").eval::<Table>().unwrap();
+        lua.load("local self = ...; assert(self.n == 42 and type(self.v) == 'table' and self.v.y == 2 and self.base == 2 and not self.old)")
+            .call::<()>(goal.instance(lua, Some(new)).unwrap()).unwrap();
     }
 }

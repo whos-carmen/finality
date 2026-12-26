@@ -23,6 +23,8 @@ use mod_api::{
 #[cfg(test)]
 mod finality_attack_tests;
 #[cfg(test)]
+mod finality_body_tests;
+#[cfg(test)]
 mod finality_navigation_bench;
 #[cfg(test)]
 mod finality_navigation_tests;
@@ -66,7 +68,40 @@ impl Blows for mobs::goals::Cx<'_, '_, '_> {
     }
 }
 
+/// Sent only while a standing mob uses a goal's order. The disk writer omits this attachment.
+static FINALITY_BODY: mod_api::AttachmentType<f32> = mod_api::AttachmentType {
+    namespace: "finality_lua",
+    name: "body",
+    default: || 0.0,
+    codec: Some(mod_api::AttachmentCodec {
+        encode: |yaw| Ok([("yaw".into(), horizon_core::nbt::Tag::Float(yaw.to_bits()))].into()),
+        decode: |body| match body.get(&"yaw".into()) {
+            Some(horizon_core::nbt::Tag::Float(yaw)) => Ok(f32::from_bits(*yaw)),
+            _ => Err(mod_api::AttachmentError::Decode),
+        },
+    }),
+    copy_on_death: false,
+    sync: true,
+};
+
 impl Game<'_> {
+    pub(in crate::game) fn sync_finality_bodies(&mut self) {
+        let changes: Vec<_> = self.mobs.iter_mut()
+            .filter_map(|m| Some((m.id, m.ordered_body_change()?))).collect();
+        if changes.is_empty() {
+            return;
+        }
+        let store = (self as &mut dyn mod_api::ServerHost).attachments();
+        for (id, yaw) in changes {
+            let holder = mod_api::Holder::Entity(id);
+            if let Some(yaw) = yaw {
+                let _ = FINALITY_BODY.set(store, holder, yaw);
+            } else {
+                let _ = FINALITY_BODY.remove(store, holder);
+            }
+        }
+    }
+
     /// [`mod_api::GoalContext::set_target`] for a caller outside a goal: the
     /// same target rules, events and refusals, over the mob's tick.
     pub(in crate::game) fn set_mob_target(
@@ -492,6 +527,9 @@ impl GoalCx<'_, '_> {
 impl GoalCxBackend for GoalCx<'_, '_> {
     fn rotation_pose(&self) -> Option<[f32; 3]> {
         Some([self.m.head_yaw, self.m.head_pitch, self.m.body_yaw])
+    }
+    fn order_body(&mut self, toward: Option<f32>, step: f32) -> bool {
+        self.m.order_body(toward, step)
     }
     fn reachable_area(&self, cost: f32, visit: &mut dyn FnMut([i32; 3], f32)) -> Option<bool> {
         self.m.reachable_area(self.w, cost, visit)

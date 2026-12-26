@@ -93,6 +93,32 @@ end,
 - Nothing happens if the target is gone, is the mob itself, or is one the mob may not attack (a creative player, for
   example). A player is only found if it is the one the game has this mob look at on that tick.
 
+## Looking and turning
+
+`mob:look_at(target)` requests a head look; it does not immediately set a pose.
+`mob.head_yaw`, `mob.head_pitch` and `mob.body_yaw` are server angles in degrees at callback entry, or `nil`
+if the backend has no pose. `mob.yaw` is the entity's rotation, not the client's interpolated body angle.
+
+A goal can hold a standing mob's body with `mob:hold_body()`, or turn it by the shortest path with
+`mob:turn_body(yaw, degrees_per_tick?)`. The yaw must be finite; speed defaults to 10 and must be greater
+than 0 and at most 180. The last request wins and lasts up to three mob ticks. Call it again in `tick`
+to keep it active. Movement takes precedence. Orders do not control shulkers or mobs riding or carrying
+another entity. The head still obeys the species' neck limit.
+
+```lua
+-- In a goal with the look flag:
+tick = function(self, mob)
+    local player = mob.nearest_player
+    if player then
+        mob:hold_body()
+        mob:look_at(player.position)
+    end
+end,
+```
+
+Finality clients use the server's body yaw while the order applies; vanilla clients derive their own body pose.
+The order is not saved. Without an order, the body's normal rotation takes over.
+
 ## Reading the world
 
 | Function | Answers |
@@ -121,20 +147,9 @@ It runs for every loaded mob of the type, so keep it cheap; a goal runs only whi
 
 ## Reachable destinations
 
-Goal callbacks expose `mob.head_yaw`, `mob.head_pitch`, and `mob.body_yaw`
-in degrees when the backend supplies them; otherwise they are `nil`. They
-are authoritative server snapshots taken at callback entry, not the
-interpolated pose rendered by a client. `mob.yaw` remains entity rotation.
-`mob:look_at` requests a look-control target; it does not instantly set these
-angles or provide a separate body-turn command.
-
 See [Sight and hearing](perception.md) for directional vision, recent server events and a short-term memory example.
 
 See [Social perception](social.md) for goal methods that expose group membership, local movement and calls, including bounded collective reports that carry a remembered subject position.
-
-See [Rotation control design](rotation-design.md) for proposed mod-facing
-turn controls and their synchronization constraints; those controls are not
-implemented yet.
 
 For a reusable decision helper that combines family bonds, separation, alarms and exploration, see the [herding example](../examples/herding/README.md).
 
@@ -247,9 +262,10 @@ Example: [`finality/examples/custom_ui/`](../examples/custom_ui/README.md).
 
 ## Persistence & runtime quirks
 
-- **Per-mob persistent state (`mob.data`):** stored in native nested NBT under `finality_lua:state` (`copy_on_death = false`, `sync = false`). Functions, threads, userdata, and buffers are stripped on encode, and so is a table inside itself (`node.next.prev`). Keys keep their type: `{ [42] = true }` has the number 42 again, written as `"#42"` in the NBT. A table of more than 50,000 values is refused with a warning, and what was saved before stays. The same goes for `self` in a goal.
-- **Dirty-state flushing:** what callbacks and goals change is kept in `entity_states` and saved with the entity when its level's tick ends (`dirty_states`). It is read back on `entity_join_level`.
-- **Goal vs. tick ordering:** `on_tick` comes from `entity_tick_post`, which fires for every entity once all mobs have ticked. `Goal` callbacks of the same tick ran before it, so it must not overwrite `entity_states` of an entity that is already in memory. `general_entity_tick` would leave out vanilla mobs.
+- **`mob.data`** is one live table per mob. Its goals and event callbacks share it, even across mods. Put mod-specific keys under your own mod id to avoid collisions. Change fields on the table, not `mob.data` itself.
+- **Saving:** the game checks the table for changes at the end of a tick in which a callback used it, or earlier if the entity is being saved. Reloading scripts rebuilds the tables from plain data. The game stores that data in native NBT under `finality_lua:state`, not sent to clients or copied on death. Numeric keys stay numeric. Unsupported values (such as functions, buffers and cyclic references) are left out; vectors become `{ x, y, z }` and metatables are not kept. If not everything can be kept, the next callback gets a table built from the saved data. More than 50,000 values or a string beyond the NBT size limit leaves the previous save in place and logs a warning.
+- **Goal `self`** is private to that goal instance. It can keep live values such as vectors and functions between callbacks, but is never saved with the mob. When the goal's definition is reloaded, only the fields that can be saved as plain data carry over. Do not retain the callback's `mob` or its methods.
+- **Ordering:** `on_tick` runs after the mob's goals, so it sees their changes to `mob.data`.
 - **What `mob:nearby()` and `mob:nearest()` see:** mobs come from a snapshot taken when their level's last tick ended, since the game has lent its mob list to the goals while they run. Everything else (players, items, projectiles) is read live.
 - **Limits:** a callback, or a script that is loading, may run for 5 seconds and take 256 MiB more memory. One that goes beyond is stopped, and nothing of its mod (or script set) runs until it is reloaded.
 - **Several mods on one entity type:** each has its own goals and callbacks and all of them run, in load order. Within a mod, a second `E:goals` or `E:on_tick` replaces the first.

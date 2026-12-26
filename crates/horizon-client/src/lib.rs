@@ -56,6 +56,14 @@ pub fn request_inspect_entity(id: u32, label: String) {
     ));
 }
 
+type AttachmentSnapshot = fn(u32, &mut horizon_core::nbt::Compound);
+static ENTITY_ATTACHMENT_SNAPSHOT: std::sync::OnceLock<AttachmentSnapshot> = std::sync::OnceLock::new();
+
+/// Finality: lets the scripting runtime add pending data to an entity's saved attachments.
+pub fn set_entity_attachment_snapshot(snapshot: AttachmentSnapshot) {
+    let _ = ENTITY_ATTACHMENT_SNAPSHOT.set(snapshot);
+}
+
 static PANEL_ACTION_CB: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
 
 /// Finality: parses and enqueues a JSON-serialized `PanelOp` for the `egui` panel manager.

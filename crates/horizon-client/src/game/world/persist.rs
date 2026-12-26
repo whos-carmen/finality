@@ -92,7 +92,7 @@ use std::{
     sync::Arc,
 };
 use {
-    horizon_core::nbt::Tag,
+    horizon_core::nbt::{Compound, Tag},
     horizon_world::{level::MovingPiston, registry::BlockStateId},
 };
 
@@ -531,16 +531,25 @@ fn read_attachments(
     live: bool,
 ) {
     if let Ok(Some(data)) = attachment_compound(tag.get(ATTACHMENTS_KEY)) {
+        let mut data = data.clone();
+        forget_body_order(&mut data);
         match maps.get_mut(&id) {
             // Made by `entity_constructing` listeners just now: saved values win.
-            Some(map) if !live => map.read_saved_over(data.clone()),
+            Some(map) if !live => map.read_saved_over(data),
             Some(_) => {}
             None => {
-                maps.insert(
-                    id,
-                    horizon_mod_runtime::attachments::Attachments::from_nbt(data.clone()),
-                );
+                maps.insert(id, horizon_mod_runtime::attachments::Attachments::from_nbt(data));
             }
+        }
+    }
+}
+
+/// A temporary rotation order never travels through a saved entity tag.
+fn forget_body_order(data: &mut Compound) {
+    if let Some(Tag::Compound(lua)) = data.get_mut(&"finality_lua".into()) {
+        lua.remove(&"body".into());
+        if lua.is_empty() {
+            data.remove(&"finality_lua".into());
         }
     }
 }
@@ -552,10 +561,13 @@ pub(super) fn write_attachments(
     maps: &HashMap<u32, horizon_mod_runtime::attachments::Attachments, impl std::hash::BuildHasher>,
 ) {
     if let Tag::Compound(root) = tag
-        && let Some(map) = maps.get(&id)
-        && attachment_compound(root.get(&ATTACHMENTS_KEY.into())).is_ok()
+        && let Ok(saved) = attachment_compound(root.get(&ATTACHMENTS_KEY.into()))
     {
-        let data = map.to_nbt();
+        let mut data = maps.get(&id).map_or_else(|| saved.cloned().unwrap_or_default(), |map| map.to_nbt());
+        forget_body_order(&mut data);
+        if let Some(snapshot) = crate::ENTITY_ATTACHMENT_SNAPSHOT.get() {
+            snapshot(id, &mut data);
+        }
         if data.is_empty() {
             root.remove(&ATTACHMENTS_KEY.into());
         } else {

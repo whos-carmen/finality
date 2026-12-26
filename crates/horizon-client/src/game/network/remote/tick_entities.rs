@@ -718,7 +718,11 @@ impl Game<'_> {
                     .extra
                     .rider
                     .is_some_and(|rider| mob_passengers.contains(&rider));
-                m.body_rotation_tick();
+                if let Some(yaw) = finality_body_yaw(&self.remote.as_ref().unwrap().attachments, m.id) {
+                    m.show_body(yaw);
+                } else {
+                    m.body_rotation_tick();
+                }
                 // A mannequin's swim amount and wings, from its synched pose.
                 if &*m.kind.id == "minecraft:mannequin" {
                     m.tick_avatar_pose(m.fluids.in_water);
@@ -959,4 +963,25 @@ impl Game<'_> {
             }
         }
     }
+}
+
+/// Finality: where the server's scripts have the body of mob `id` just now (`finality_lua`'s synced `body`).
+fn finality_body_yaw(
+    attachments: &std::collections::HashMap<
+        horizon_mod_runtime::attachments::Holder,
+        horizon_mod_runtime::attachments::ResidentAttachments,
+    >,
+    id: u32,
+) -> Option<f32> {
+    use horizon_core::nbt::Tag;
+    let holder = horizon_mod_runtime::attachments::Holder::Entity(id);
+    let entry = attachments.get(&holder)?.entry("finality_lua", "body");
+    let saved = entry.ok()??.saved()?;
+    let Some(Tag::Compound(body)) = saved.get(&"value".into()) else {
+        return None;
+    };
+    let Some(Tag::Float(bits)) = body.get(&"yaw".into()) else {
+        return None;
+    };
+    Some(f32::from_bits(*bits)).filter(|yaw| yaw.is_finite())
 }

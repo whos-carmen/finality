@@ -48,6 +48,7 @@ export type Mob = {
     in_water: boolean,
     navigation_done: boolean,
     nearest_player: PlayerInfo?,
+    -- One persistent table shared by this mob's goals and events. Change its fields.
     data: { [any]: any },
     block: (self: Mob, x: number, y: number, z: number) -> string?,
     surface_height: (self: Mob, x: number, z: number) -> number?,
@@ -166,6 +167,10 @@ export type GoalMob = Mob & {
     head_yaw: number?,
     head_pitch: number?,
     body_yaw: number?,
+    -- Standing body orders last up to three ticks. Movement and riding take precedence.
+    hold_body: (self: GoalMob) -> (),
+    -- Shortest path to a finite yaw; speed defaults to 10 and must be in (0, 180].
+    turn_body: (self: GoalMob, yaw: number, degrees_per_tick: number?) -> (),
     eye_position: vector,
     can_see: (self: GoalMob, point: vector, range: number?, fov: number?) -> boolean,
     heard: (self: GoalMob, kind: string?, sensitivity: number?) -> { HeardEvent },
@@ -183,6 +188,7 @@ export type GoalMob = Mob & {
     attack: (self: GoalMob, target: number | NearbyEntity | PlayerInfo) -> (),
 }
 
+-- Each goal instance keeps its own self. Only plain data carries over when its definition reloads.
 export type GoalDef = {
     name: string,
     flags: { GoalFlag }?,
@@ -195,7 +201,7 @@ export type GoalDef = {
 }
 
 -- The mob of an `on_...` callback or an `entity_interact` event. It has no methods: those need a goal. Changes to
--- `data` are kept, except in `on_death`.
+-- `data` are shared with that mob's goals.
 export type EventMob = {
     id: number,
     kind: string,

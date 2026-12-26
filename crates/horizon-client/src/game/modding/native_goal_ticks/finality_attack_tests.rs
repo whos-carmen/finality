@@ -88,8 +88,7 @@ fn finality_luau_goal_attacks_and_the_victim_hears_it() {
             );
             let rt = finality_lua::runtime().unwrap();
             let rt = rt.lock().unwrap();
-            let states = rt.bridge().lock().unwrap().entity_states[&95].clone();
-            let json = states.json;
+            let json = rt.entity_state(95).json;
             assert!(json.contains("\"hurt_by\":95") && json.contains("\"blows\":1"), "{json}");
         });
     });

@@ -180,6 +180,7 @@ fn window_closed(had: &mut bool, has: bool) -> bool {
 impl FinalityUi {
     pub fn new(window: &Window, focus_key_label: impl Into<String>) -> Self {
         let ctx = Context::default();
+        ctx.set_fonts(assets::default_fonts());
         let mut visuals = egui::Visuals::dark();
         visuals.text_cursor.stroke = egui::Stroke::new(2.0, egui::Color32::WHITE);
         ctx.set_visuals(visuals);

@@ -113,14 +113,15 @@ pub struct SharedBridge {
     /// Warnings already logged about what scripts do every tick.
     pub(crate) warned: HashSet<String>,
     pub last_error: Option<String>,
-    /// Per-entity live cache (UUID or entity id -> `EntityAiState`) for headless tests
-    /// and fallback lookups outside `EntityPartState` edit scopes.
+    /// What each entity would save, as of the last time its `mob.data` was looked at (`mob_data.rs`).
     pub entity_states: HashMap<u32, EntityAiState>,
     /// Latest log lines emitted via `horizon.log(...)`, at most `MAX_LOGS` (useful for tests & diagnostics).
     pub logs: Vec<String>,
     pub(crate) social: crate::social::SocialWorld,
     /// Panels and windows of the players on this server.
     pub ui: UiPlayers,
+    /// Entities whose `mob.data` a callback has had since.
+    pub(crate) touched: HashSet<u32>,
     /// Entity IDs whose `EntityAiState` changed in memory and need committing to NBT.
     pub dirty_states: HashSet<u32>,
     /// The entities of each level as its tick ended, until the server tick publishes them.
@@ -133,6 +134,8 @@ pub struct LuauRuntime {
     watchdog: Arc<Watchdog>,
     /// Where scripts find the world while the game runs them (`live_world.rs`).
     live: Table,
+    /// `mob.data` by entity id (`mob_data.rs`).
+    pub(crate) mob_data: Table,
     bridge: Arc<Mutex<SharedBridge>>,
     pub(crate) packages: Vec<ScriptPackage>,
     pub(crate) modules: ModuleCache,
@@ -163,6 +166,7 @@ impl LuauRuntime {
         let lua = Lua::new();
         let watchdog = Watchdog::install(&lua);
         let live = lua.create_table().map_err(|e| e.to_string())?;
+        let mob_data = lua.create_table().map_err(|e| e.to_string())?;
 
         let bundle = load_bundle(&packages);
         let order = bundle.package_order.clone();
@@ -174,7 +178,7 @@ impl LuauRuntime {
             globals: lua.globals(),
         };
 
-        let runtime = Self { lua, watchdog, live, bridge, packages, modules, seen };
+        let runtime = Self { lua, watchdog, live, mob_data, bridge, packages, modules, seen };
         runtime.install_globals()?;
         runtime.lua.sandbox(true).map_err(|e| format!("luau sandbox: {e}"))?;
         for mod_id in order {
@@ -1265,7 +1269,7 @@ pub fn hit_to_lua(lua: &Lua, hit: &crate::world_api::RaycastHit) -> mlua::Result
 }
 
 pub fn player_to_lua(lua: &Lua, p: &PlayerSnapshot) -> mlua::Result<Table> {
-    let t = lua.create_table()?;
+    let t = lua.create_table_with_capacity(0, 14)?;
     t.set("id", p.entity_id)?;
     t.set("name", p.name.as_str())?;
     t.set("uuid", p.uuid.as_str())?;
@@ -1297,7 +1301,7 @@ pub fn player_to_lua(lua: &Lua, p: &PlayerSnapshot) -> mlua::Result<Table> {
 }
 
 pub fn nearby_to_lua(lua: &Lua, n: &NearbyEntitySnapshot) -> mlua::Result<Table> {
-    let t = lua.create_table()?;
+    let t = lua.create_table_with_capacity(0, 7)?;
     t.set("id", n.id)?;
     t.set("velocity", vec3_to_lua(n.velocity))?;
     t.set("kind", n.kind.as_str())?;

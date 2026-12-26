@@ -4,9 +4,11 @@
 //! bundles its own Luau scripts under `scripts/*.luau` (or `.lua`), either inside an
 //! unpacked mod folder (hot-reloadable) or a `.hmod` zip archive (reloaded on `/scripts reload`).
 
+mod body;
 pub mod commands;
 pub mod goals;
 mod live_world;
+mod mob_data;
 mod navigation;
 mod perception;
 pub mod reload;
@@ -111,6 +113,21 @@ pub fn runtime() -> Result<Arc<Mutex<LuauRuntime>>, String> {
     runtime.clone()
 }
 
+/// Includes script mutations made before this entity was saved, even if the level's tick has not ended.
+pub fn snapshot_entity_attachments(id: u32, attachments: &mut horizon_core::nbt::Compound) {
+    let Some(Ok(rt)) = RUNTIME.get() else { return };
+    let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = rt.settle(id);
+    let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = b.entity_states.get(&id).filter(|_| b.dirty_states.contains(&id)) else { return };
+    let Ok(state) = state.encode_nbt() else { return };
+    use horizon_core::nbt::Tag;
+    let namespace = attachments.entry("finality_lua".into()).or_insert_with(|| Tag::Compound(Default::default()));
+    if let Tag::Compound(namespace) = namespace {
+        namespace.insert("state".into(), Tag::Compound([("value".into(), Tag::Compound(state))].into()));
+    }
+}
+
 /// Reloads every mod's scripts, one mod's, or one of its script sets, while preserving entity
 /// NBT state.
 pub fn reload(mod_id: Option<&str>, set: Option<&str>) -> Result<ReloadReport, String> {
@@ -134,21 +151,15 @@ struct LuauEntityPart {
 struct EventMob {
     id: u32,
     table: mlua::Table,
-    data: mlua::Table,
-    saved: EntityAiState,
 }
 
 impl EventMob {
     fn new(rt: &LuauRuntime, id: u32, kind: &str) -> mlua::Result<Self> {
-        let states = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-        let saved = states.entity_states.get(&id).cloned().unwrap_or_default();
-        drop(states);
-        let table = rt.lua().create_table()?;
-        let data = state::state_to_lua_table(rt.lua(), &saved)?;
+        let table = rt.lua().create_table_with_capacity(0, 8)?;
         table.set("id", id)?;
         table.set("kind", kind)?;
-        table.set("data", &data)?;
-        Ok(Self { id, table, data, saved })
+        table.set("data", rt.mob_data(id)?)?;
+        Ok(Self { id, table })
     }
 
     fn read(self, host: &dyn mod_api::Host, entity: mod_api::EntityRef) -> mlua::Result<Self> {
@@ -163,16 +174,7 @@ impl EventMob {
 
     /// Keeps what callbacks changed in `data`. The next flush saves it with the entity.
     fn keep(&self, rt: &LuauRuntime) {
-        match state::lua_table_to_state(&self.data) {
-            Ok(state) if state != self.saved => {
-                let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-                b.social.restore(self.id, &state);
-                b.entity_states.insert(self.id, state);
-                b.dirty_states.insert(self.id);
-            }
-            Ok(_) => {}
-            Err(state::TooLarge) => rt.warn_once("mob.data of an event is too large to save; what it held before is kept".into()),
-        }
+        rt.touched(self.id);
     }
 }
 
@@ -398,8 +400,7 @@ impl Hooks for FinalityLua {
             if callbacks.is_empty() {
                 return;
             }
-            let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-            (callbacks, b.entity_states.contains_key(&event.entity))
+            (callbacks, rt.knows_mob(event.entity))
         };
         // Gone in its own tick, or dying: `on_death` was the last scripts hear of it.
         let Some(entity) = host.entity(event.entity) else {
@@ -413,13 +414,9 @@ impl Hooks for FinalityLua {
         let level = entity.level(host);
         let now = level.and_then(|level| level.game_time(host));
         let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
-        {
-            let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-            b.scheduler.catch_up(now);
-            if let Some(saved) = saved {
-                b.social.restore(event.entity, &saved);
-                b.entity_states.insert(event.entity, saved);
-            }
+        rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).scheduler.catch_up(now);
+        if let Some(saved) = saved {
+            rt.load_mob(event.entity, saved);
         }
         let mob = EventMob::new(&rt, event.entity, event.kind).and_then(|mob| mob.read(host, entity));
         if let Ok(mob) = mob {
@@ -581,22 +578,17 @@ impl Hooks for FinalityLua {
         computer::stop();
         if let Ok(rt) = runtime() {
             let rt = rt.lock().unwrap();
+            rt.forget_mobs();
             let mut b = rt.bridge().lock().unwrap();
             b.social = Default::default();
             b.ui.clear_players();
-            b.entity_states.clear();
-            b.dirty_states.clear();
             b.call_context = Default::default();
         }
     }
 
     fn entity_leave_level(&self, _: &mut dyn ServerHost, event: &mut mod_api::EntityLeaveLevelEvent<'_>) {
         if let Ok(rt) = runtime() {
-            let rt = rt.lock().unwrap();
-            let mut b = rt.bridge().lock().unwrap();
-            b.social.remove(event.entity);
-            b.entity_states.remove(&event.entity);
-            b.dirty_states.remove(&event.entity);
+            rt.lock().unwrap().forget_mob(event.entity);
         }
     }
 
@@ -682,10 +674,7 @@ impl Hooks for FinalityLua {
         };
         if tracked && let Some(entity_ref) = host.entity(event.entity) {
             if let Ok(Some(saved)) = LuauEntityPart::state_existing(host, entity_ref) {
-                let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
-                let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-                b.social.restore(event.entity, &saved);
-                b.entity_states.insert(event.entity, saved);
+                rt.lock().unwrap_or_else(|e| e.into_inner()).load_mob(event.entity, saved);
             }
         }
         let actions = {
@@ -767,13 +756,10 @@ impl Hooks for FinalityLua {
                             rt.call_isolated(&unit, &format!("{}::on_death", event.kind), func, (&mob.table, &cause_tbl));
                         }
                     });
+                    mob.keep(&rt);
                 }
             }
-            let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-            b.entity_states.remove(&event.entity);
-            b.social.remove(event.entity);
-            b.dirty_states.remove(&event.entity);
-            b.scheduler.take_actions()
+            rt.bridge().lock().unwrap_or_else(|e| e.into_inner()).scheduler.take_actions()
         };
         flush_actions(host, actions);
         mod_api::Flow::Continue
@@ -951,12 +937,12 @@ fn flush_actions(host: &mut dyn ServerHost, actions: Vec<PendingAction>) {
     }
 }
 
-/// Commits any in-memory `EntityAiState` mutations back into each entity's native NBT attachment map.
+/// Commits what scripts changed in `mob.data` into each entity's native NBT attachment map.
 fn flush_dirty_states(host: &mut dyn ServerHost, rt: &Arc<Mutex<LuauRuntime>>) {
     let dirty: Vec<u32> = {
         let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
         let b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
-        b.dirty_states.iter().copied().collect()
+        b.dirty_states.union(&b.touched).copied().collect()
     };
     // An entity of another level stays dirty until that level's turn; one that is gone was forgotten when it left.
     let here: Vec<_> = dirty.into_iter().filter_map(|id| Some((id, host.entity(id)?))).collect();
@@ -965,20 +951,28 @@ fn flush_dirty_states(host: &mut dyn ServerHost, rt: &Arc<Mutex<LuauRuntime>>) {
     }
     let pending: Vec<(u32, mod_api::EntityRef, EntityAiState)> = {
         let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
-        let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
         here.into_iter()
             .filter_map(|(id, entity)| {
-                b.dirty_states.remove(&id);
-                Some((id, entity, b.entity_states.get(&id)?.clone()))
+                let _ = rt.settle(id);
+                let mut b = rt.bridge().lock().unwrap_or_else(|e| e.into_inner());
+                b.dirty_states.remove(&id).then(|| b.entity_states.get(&id).cloned()).flatten().map(|state| (id, entity, state))
             })
             .collect()
     };
     let mut retry = Vec::new();
     for (id, entity, state) in pending {
-        match LuauEntityPart::edit_state(host, entity, |_, s| *s = state.clone()) {
-            Ok(()) => {}
-            Err(mod_api::PartStateError::HolderBusy) => retry.push(id),
-            Err(mod_api::PartStateError::Stale) => {}
+        match host.entity_residency(entity) {
+            mod_api::EntityResidency::InPlace => {}
+            mod_api::EntityResidency::Busy | mod_api::EntityResidency::OtherLevel => {
+                retry.push(id);
+                continue;
+            }
+            _ => continue,
+        }
+        // The data is already settled. A single attachment write needs no Part edit transaction.
+        match AI_STATE_ATTACHMENT.set(host.attachments(), mod_api::Holder::Entity(id), state) {
+            Ok(()) | Err(mod_api::AttachmentError::MissingHolder) => {}
+            Err(mod_api::AttachmentError::HolderBusy) => retry.push(id),
             Err(err) => {
                 let rt = rt.lock().unwrap_or_else(|e| e.into_inner());
                 rt.warn_once(format!("could not save mob.data: {err}"));
